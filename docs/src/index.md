@@ -62,6 +62,14 @@ first numeric factorization. Use `copy(factor)` to get an independent factorizat
 example to refactor it without affecting the original. This costs as much as a new
 factorization.
 
+## With `lu`
+
+From Julia 1.15, whose SparseArrays has an interface for solvers, `lu(A; alg = KLU.KLUSolver())`
+returns a `KLUFactorization`, and `lu!(F, A)` refactorizes it. They take any sparse matrix,
+such as a view, an adjoint, or one of integers, and SparseArrays gives `ldiv!`, `rdiv!`, `\`
+and `/` with `F`, `F'` and `transpose(F)` for any dense or sparse right-hand side. Unlike
+`klu(A)`, they copy the values of `A`.
+
 ## Checking a factorization
 
 `rcond` is a cheap estimate of the reciprocal condition number, `condest` is a more accurate

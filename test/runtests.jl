@@ -3,6 +3,7 @@ using KLU: increment!, KLUITypes, decrement, klu!, KLUFactorization,
 klu_analyze!, klu_factor!, klu_refactor!
 using Test
 using Serialization
+using SparseArrays
 using SparseArrays: SparseMatrixCSC, sparse, sprand, spzeros, dropzeros!, nnz, nonzeros
 using LinearAlgebra
 
@@ -251,14 +252,26 @@ using LinearAlgebra
                 P = rand(Tv, 10, 10)
                 P0 = copy(P)
                 for V in (view(P, 1:2:9, 1:3), view(P, 5:-1:1, 1:3), view(P, 1:5, 3:-1:1),
-                          view(P, 1:5, StepRangeLen(2, 0, 3))), op in (identity, adjoint, transpose)
-                    @test_throws ArgumentError ldiv!(op(F), V)
+                          view(P, 1:5, StepRangeLen(2, 0, 3))),
+                        (op, M) in ((identity, Ad), (adjoint, Ad'), (transpose, transpose(Ad)))
+                    if KLU._SOLVER_INTERFACE
+                        # SparseArrays solves in a copy a layout that libklu does not take
+                        V0 = copy(V)
+                        @test ldiv!(op(F), V) === V
+                        @test M * V ≈ V0
+                        V .= V0
+                    else
+                        @test_throws ArgumentError ldiv!(op(F), V)
+                    end
                 end
-                # A layout is rejected before an unfactored K is factored.
-                K = KLUFactorization(A)
-                @test_throws ArgumentError ldiv!(K, view(P, 1:5, 3:-1:1))
-                @test K._numeric == C_NULL
                 @test P == P0
+                if !KLU._SOLVER_INTERFACE
+                    # A layout is rejected before an unfactored K is factored.
+                    K = KLUFactorization(A)
+                    @test_throws ArgumentError ldiv!(K, view(P, 1:5, 3:-1:1))
+                    @test K._numeric == C_NULL
+                    @test P == P0
+                end
             end
         end
     end
@@ -793,4 +806,30 @@ end
     finalize(D)
     @test D._symbolic == C_NULL && D._numeric == C_NULL
     @test K \ b ≈ x
+end
+
+@testset "KLUSolver, through the interface for solvers of SparseArrays" begin
+    if KLU._SOLVER_INTERFACE
+        A = sparse([4 1 0; 2 3 1; 0 1 5])
+        b = [1.0, 2.0, 3.0]
+        K = lu(A; alg = KLU.KLUSolver())
+        @test K isa KLUFactorization{Float64}
+        @test K \ b ≈ Matrix(A) \ b
+        @test b' / K ≈ b' / Matrix(A)
+        @test K' \ sparse(b) isa SparseArrays.SparseVector && K' \ sparse(b) ≈ Matrix(A)' \ b
+        # K keeps a copy of the values
+        @test nonzeros(K) !== nonzeros(A)
+        S = float(A)
+        K = lu(S; alg = KLU.KLUSolver())
+        @test nonzeros(K) !== nonzeros(S)
+        # refactorization, from any form of sparse matrix
+        @test lu!(K, 2A) === K
+        @test K \ b ≈ Matrix(2A) \ b
+        @test lu!(K, view(3A, :, 1:3)) \ b ≈ Matrix(3A) \ b
+        @test_throws ArgumentError lu!(K, sparse(1.0I, 3, 3))
+        @test_throws ArgumentError lu!(K, A * im)
+        @test_throws ArgumentError lu(sparse(big.([1.0 0; 0 1])); alg = KLU.KLUSolver())
+    else
+        @test !isdefined(KLU, :KLUSolver)
+    end
 end

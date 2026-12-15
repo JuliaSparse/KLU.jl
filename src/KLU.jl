@@ -113,7 +113,14 @@ function _common(T)
     end
 end
 
-abstract type AbstractKLUFactorization{Tv, Ti} <: LinearAlgebra.Factorization{Tv} end
+# A SparseArrays with the interface for solvers gives `ldiv!`, `rdiv!`, `\\` and `/` from
+# `SparseArrays.solver_solve!`, see the end of this file.
+const _SOLVER_INTERFACE = isdefined(SparseArrays, :SparseFactorization)
+@static if _SOLVER_INTERFACE
+    abstract type AbstractKLUFactorization{Tv, Ti} <: SparseArrays.SparseFactorization{Tv, Ti} end
+else
+    abstract type AbstractKLUFactorization{Tv, Ti} <: LinearAlgebra.Factorization{Tv} end
+end
 
 # At exit Julia runs *all* finalizers, even for objects in use by tasks still running on other
 # threads, so freeing factors then crashes in-flight solves. `atexit` hooks run before this
@@ -252,8 +259,6 @@ The values of the matrix factored by `K`.
     See [`klu`](@ref) for what changing these values means for `K`.
 """
 nonzeros(K::AbstractKLUFactorization) = K.nzval
-
-Base.transpose(K::AbstractKLUFactorization) = TransposeFactorization(K)
 
 # During normal operation an object being finalized is unreachable, so no other task
 # can be holding its lock or be inside a libklu call on it. (Any in-flight call keeps
@@ -1050,6 +1055,60 @@ function solve(klu, B; check=true)
     return solve!(klu, X; check)
 end
 
+@static if _SOLVER_INTERFACE
+
+# `ldiv!`, `rdiv!`, `\\` and `/` with `K`, `K'` and `transpose(K)`, for any right-hand side
+function SparseArrays.solver_solve!(X::StridedVecOrMat{Tv}, K::AbstractKLUFactorization{Tv},
+                                    B::StridedVecOrMat{Tv}, op) where {Tv}
+    X === B || copyto!(X, B)
+    return solve!(op === identity ? K : op(K), X)
+end
+
+"""
+    KLU.KLUSolver()
+
+The solver of `lu(A; alg = KLU.KLUSolver())`, which returns a [`KLUFactorization`](@ref) of
+the square sparse matrix `A`, and of `lu!(K, A)`, which refactorizes `K` with the values of `A`
+as [`klu!`](@ref) does. It takes real and complex matrices of floating-point, integer and
+rational numbers, which it converts to `Float64` or `ComplexF64`, and it copies the values of
+`A`, which `klu(A)` and `klu!(K, A)` keep.
+
+!!! compat "Julia 1.15"
+    `KLUSolver` needs the interface for solvers of SparseArrays in Julia 1.15.
+"""
+struct KLUSolver <: SparseArrays.SparseSolver end
+
+const _KLUConvertTypes = Union{Float16, Float32, Float64, Bool, Base.BitInteger, Rational{<:Base.BitInteger}}
+_kluindtype(::Type{Ti}) where {Ti} = Ti <: KLUITypes ? Ti : Int
+SparseArrays.solver_matrixtype(::typeof(lu), ::KLUSolver, ::Type{SparseMatrixCSC{Tv, Ti}}) where {Tv<:_KLUConvertTypes, Ti} =
+    SparseMatrixCSC{Float64, _kluindtype(Ti)}
+SparseArrays.solver_matrixtype(::typeof(lu), ::KLUSolver, ::Type{SparseMatrixCSC{Tv, Ti}}) where {Tv<:Complex{<:_KLUConvertTypes}, Ti} =
+    SparseMatrixCSC{ComplexF64, _kluindtype(Ti)}
+
+# `A` may be the caller's matrix, whose values `K` must not keep
+_kluvalues(::Type{Tv}, A::SparseMatrixCSC) where {Tv} = Vector{Tv}(view(nonzeros(A), 1:nnz(A)))
+
+function SparseArrays.solver_factorize(::typeof(lu), ::KLUSolver, A::SparseMatrixCSC{Tv};
+                                       check = true, allowsingular = false) where {Tv}
+    n = LinearAlgebra.checksquare(A)
+    return klu(n, decrement(SparseArrays.getcolptr(A)), decrement(rowvals(A)), _kluvalues(Tv, A);
+               check, allowsingular)
+end
+
+function SparseArrays.solver_refactorize!(::typeof(lu), K::KLUFactorization{Tv}, A::SparseMatrixCSC;
+                                          check = true, allowsingular = false) where {Tv}
+    size(K) == size(A) || throw(DimensionMismatch(lazy"the factorization is of a $(size(K)) matrix, but the matrix is $(size(A))"))
+    _same_indices(K.colptr, SparseArrays.getcolptr(A)) && _same_indices(K.rowval, rowvals(A)) ||
+        throw(ArgumentError("The pattern of the original matrix must match the pattern of the refactor."))
+    Tv <: Real && !(eltype(A) <: Real) &&
+        throw(ArgumentError(lazy"cannot refactorize the real $(typeof(K)) with a matrix of eltype $(eltype(A)). Use `lu(A; alg = KLU.KLUSolver())`."))
+    return klu!(K, _kluvalues(Tv, A); check, allowsingular)
+end
+
+else
+
+Base.transpose(K::AbstractKLUFactorization) = TransposeFactorization(K)
+
 # we are not adding check to `ldiv!` since it is not in the contract.
 LinearAlgebra.ldiv!(klu::AbstractKLUFactorization{Tv}, B::StridedVecOrMat{Tv}) where {Tv<:KLUTypes} =
     solve!(klu, B)
@@ -1065,6 +1124,8 @@ function LinearAlgebra.ldiv!(klu::Union{AdjointFactorization{Tv, K},TransposeFac
     imagX = solve(klu, imag(B))
     realX = solve(klu, real(B))
     map!(complex, B, realX, imagX)
+end
+
 end
 
 end
